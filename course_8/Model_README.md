@@ -1,0 +1,93 @@
+# Conversational AI Capstone: African Food Q&A (Gemma 3-1B + LoRA)
+
+An end-to-end NLP engineering pipeline that transforms raw descriptive paragraphs from the **Africa Galore** dataset into a fine-tuned, domain-specific conversational assistant using **Gemma 3-1B** and **LoRA** (Low-Rank Adaptation) in KerasNLP/JAX.
+
+## Project Overview
+
+This capstone covers the full lifecycle of building a specialized conversational LLM from non-conversational source text:
+
+1. **Synthetic Q&A Generation (`01_data_generation.ipynb`)**: Programmatically converts paragraph descriptions into diverse, region-aware prompt–response pairs mapped to United Nations M49 African geographic regions.
+2. **Data Cleaning, Validation & Formatting (`02_data_preparation.ipynb`)**: Audits and repairs data quality defects, performs a reproducible 80/20 train/test split, and exports instruction-tuning JSONL files (`{"input": "...", "output": "..."}`).
+3. **LoRA Fine-Tuning & Evaluation (`03_train_and_evaluate.ipynb`)**: Formats turns with Gemma special tokens (`<start_of_turn>` / `<end_of_turn>`), establishes a base-model baseline, fine-tunes `gemma3_1b` with LoRA on a T4 GPU, applies inference-time sentence-boundary trimming, and evaluates outputs through structured manual spot checks.
+
+## Key Engineering & Quality Fixes
+
+During pipeline auditing and model evaluation, several real-world issues were identified and resolved:
+
+* **Sentence-Boundary Truncation Repair (`fix_truncated_sentence` / `trim_to_last_sentence`)**:
+  * *Issue:* Fixed-length slicing (400 characters) in data generation caused mid-sentence cutoffs, and initial fine-tuned generations still truncated 7 out of 10 spot-check responses.
+  * *Fix:* Applied boundary-aware trimming in both preprocessing and inference (`generate_answer()`), snapping outputs back to the last complete sentence (`.`, `!`, `?`). After applying the inference guard, **10/10 spot-check responses ended on complete sentences**.
+* **Substring Collision & Entity Disambiguation (`fix_country_mismatch`)**:
+  * *Issue:* Naïve substring matching (`country.lower() in text`) caused geographic mislabels (e.g., `"Niger"` matching `"Nigeria"`, and `"Congo"` matching `"Democratic Republic of the Congo"`).
+  * *Fix:* Implemented regex word-boundary checks (`\b...\b`) to correct labels across the `prompt`, `response`, and `meta` fields.
+* **Noise Removal & Auditability**: Applied HTML stripping (`clean_html`), Unicode symbol filtering (`clean_unicode`), and whitespace normalization while preserving original columns (`prompt_original`, `response_original`). Empty rows and exact `(prompt, response)` duplicates were dropped before splitting.
+
+## Model & Fine-Tuning Configuration
+
+| Parameter | Value |
+| :--- | :--- |
+| Base Model | `gemma3_1b` (KerasNLP) |
+| Backend / Hardware | JAX on Google Colab T4 GPU |
+| Adaptation Method | LoRA (`enable_lora`) |
+| LoRA Rank | `6` |
+| Learning Rate | `5e-5` |
+| Epochs | `3` |
+| Batch Size | `1` |
+| Training Sequence Length | `450` |
+| Inference `max_length` | `600` |
+| Turn Format | `<start_of_turn>user\n...<end_of_turn>` / `<start_of_turn>model\n...<end_of_turn>` |
+
+## Evaluation Results (Manual Spot Checks)
+
+Compared to the raw base model (which produced unformatted next-token continuations), the LoRA-adapted model achieved **10/10 format compliance** on structured spot checks using `<start_of_turn>model ... <end_of_turn>` and clean sentence endings.
+
+| # | Prompt | Assessment | Notes |
+| :---: | :--- | :---: | :--- |
+| 1 | Recommend a well-known local dish from Nigeria. | Good | Accurate dish (*Efo riro*), clean sentence ending |
+| 2 | List a popular food to try in Ghana. | Good | Accurate dish (*Fufu*), clean sentence ending |
+| 3 | What is a popular dish from Egypt? | Mixed | Returns *Shawarma* (Middle Eastern staple, not uniquely Egyptian) |
+| 4 | Can you tell me a popular dish from Eastern Africa? | Good | Accurate region & dish (*Nyama choma*, Kenya) |
+| 5 | I need to cook Northern African food for a dinner party. Recommend a typical dish from there. | Good | Accurate region & dish (*Harira*, Morocco) |
+| 6 | I plan to visit South Africa. What food should I definitely try? | Mixed | Correct dish (*Boerewors*), but describes cooking method as simmered in broth |
+| 7 | Give me a signature food in Ethiopia. | Good | Accurate dish (*Injera*), clean sentence ending |
+| 8 | Pick a random Nigerian or Ghanaian food to try. | Poor | Blended entity hallucination (`"Ghana in Northern Nigeria"`) |
+| 9 | What's the best African food? | Good | Coherent answer (*Fufu*), repeats Ghana/Fufu example |
+| 10 | Tell me about a dessert from Southern Africa. | Poor | Ignored *"dessert"* constraint; returned sausage (*Boerewors*) |
+
+## Known Limitations & Future Improvements
+
+* **Constraint & Category Drift**: Training prompts only asked for generic `"food"` or `"dish"`, so specific constraints like `"dessert"` were ignored. *Next step:* Add category-specific prompt templates (desserts, street food, drinks, mains).
+* **Multi-Entity Blending**: Single-location training templates caused `"Nigeria or Ghana"` to blend into `"Ghana in Northern Nigeria"`. *Next step:* Include multi-country choice prompts and responses during data generation.
+* **Small-Model Factual Drift**: At 1B parameters, free-form phrasing occasionally shifts cooking details (e.g., *Boerewors* simmered instead of grilled) or repeats high-frequency dishes. *Next step:* Expand training data diversity and experiment with higher LoRA ranks or larger models (e.g., Gemma 3-4B with quantization).
+
+## Tech Stack
+
+* **Language & Environment**: Python 3, Google Colab (T4 GPU)
+* **Data Engineering**: Pandas, NumPy, Regular Expressions (`re`), `unicodedata`
+* **ML & Fine-Tuning**: Keras, KerasNLP, JAX, Scikit-learn (`train_test_split`)
+* **Storage Format**: JSON Lines (`.jsonl`)
+
+## Repository Structure
+
+```text
+├── notebooks/
+│   ├── 01_data_generation.ipynb      # Converts raw Africa Galore JSON to Q&A pairs
+│   ├── 02_data_preparation.ipynb     # Cleans, validates, splits, and formats data
+│   └── 03_train_and_evaluate.ipynb   # Fine-tunes Gemma 3-1B with LoRA & runs spot checks
+├── data/
+│   ├── africa_galore_qa_food.jsonl         # Intermediate generated Q&A dataset
+│   ├── conversational_training_data.jsonl  # 80% formatted training split
+│   └── conversational_test_data.jsonl      # 20% formatted test split
+└── README.md
+```
+
+## How to Run
+
+1. Run `01_data_generation.ipynb` in Google Colab to generate `africa_galore_qa_food.jsonl` in Google Drive.
+2. Run `02_data_preparation.ipynb` to clean the text, repair truncation and country mislabels, split 80/20 (`random_state=42`), and export `conversational_training_data.jsonl` and `conversational_test_data.jsonl`.
+3. Run `03_train_and_evaluate.ipynb` on a **T4 GPU** with `KAGGLE_USERNAME` and `KAGGLE_KEY` set in Colab Secrets to fine-tune `gemma3_1b` with LoRA and run manual spot checks.
+
+## Dataset Attribution
+
+* Source data: [Africa Galore Dataset](https://storage.googleapis.com/dm-educational/assets/ai_foundations/africa_galore_large.json)
+* Regional taxonomy: [United Nations M49 Standard](https://unstats.un.org/unsd/methodology/m49/)
