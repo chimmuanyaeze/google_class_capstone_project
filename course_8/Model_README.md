@@ -8,7 +8,7 @@ This capstone covers the full lifecycle of building a specialized conversational
 
 1. **Synthetic Q&A Generation (`01_data_generation.ipynb`)**: Programmatically converts paragraph descriptions into diverse, region-aware prompt–response pairs mapped to United Nations M49 African geographic regions.
 2. **Data Cleaning, Validation & Formatting (`02_data_preparation.ipynb`)**: Audits and repairs data quality defects, performs a reproducible 80/20 train/test split, and exports instruction-tuning JSONL files (`{"input": "...", "output": "..."}`).
-3. **LoRA Fine-Tuning & Evaluation (`03_train_and_evaluate.ipynb`)**: Formats turns with Gemma special tokens (`<start_of_turn>` / `<end_of_turn>`), establishes a base-model baseline, fine-tunes `gemma3_1b` with LoRA on a T4 GPU, applies inference-time sentence-boundary trimming, and evaluates outputs through structured manual spot checks.
+3. **LoRA Fine-Tuning & Evaluation (`03_train_and_evaluate.ipynb`)**: Formats turns with Gemma special tokens (`<start_of_turn>` / `<end_of_turn>`), establishes a base-model baseline, fine-tunes `gemma3_1b` with LoRA on a T4 GPU, applies inference-time sentence-boundary trimming, and evaluates outputs across manual spot checks, unseen test examples, and seen training examples.
 
 ## Key Engineering & Quality Fixes
 
@@ -16,7 +16,7 @@ During pipeline auditing and model evaluation, several real-world issues were id
 
 * **Sentence-Boundary Truncation Repair (`fix_truncated_sentence` / `trim_to_last_sentence`)**:
   * *Issue:* Fixed-length slicing (400 characters) in data generation caused mid-sentence cutoffs, and initial fine-tuned generations still truncated 7 out of 10 spot-check responses.
-  * *Fix:* Applied boundary-aware trimming in both preprocessing and inference (`generate_answer()`), snapping outputs back to the last complete sentence (`.`, `!`, `?`). After applying the inference guard, **10/10 spot-check responses ended on complete sentences**.
+  * *Fix:* Applied boundary-aware trimming in both preprocessing and inference (`generate_answer()`), snapping outputs back to the last complete sentence (`.`, `!`, `?`). After applying the inference guard, **all evaluated responses (10/10 spot checks, 5/5 unseen test, 5/5 seen training) ended on complete sentences**.
 * **Substring Collision & Entity Disambiguation (`fix_country_mismatch`)**:
   * *Issue:* Naïve substring matching (`country.lower() in text`) caused geographic mislabels (e.g., `"Niger"` matching `"Nigeria"`, and `"Congo"` matching `"Democratic Republic of the Congo"`).
   * *Fix:* Implemented regex word-boundary checks (`\b...\b`) to correct labels across the `prompt`, `response`, and `meta` fields.
@@ -37,9 +37,11 @@ During pipeline auditing and model evaluation, several real-world issues were id
 | Inference `max_length` | `600` |
 | Turn Format | `<start_of_turn>user\n...<end_of_turn>` / `<start_of_turn>model\n...<end_of_turn>` |
 
-## Evaluation Results (Manual Spot Checks)
+## Evaluation Results
 
-Compared to the raw base model (which produced unformatted next-token continuations), the LoRA-adapted model achieved **10/10 format compliance** on structured spot checks using `<start_of_turn>model ... <end_of_turn>` and clean sentence endings.
+Compared to the raw base model (which produced unformatted next-token continuations), the LoRA-adapted model achieved **100% format compliance** across all three evaluation suites using `<start_of_turn>model ... <end_of_turn>` delimiters and clean sentence endings.
+
+### 1. Manual Spot Checks (10 Prompts)
 
 | # | Prompt | Assessment | Notes |
 | :---: | :--- | :---: | :--- |
@@ -54,11 +56,32 @@ Compared to the raw base model (which produced unformatted next-token continuati
 | 9 | What's the best African food? | Good | Coherent answer (*Fufu*), repeats Ghana/Fufu example |
 | 10 | Tell me about a dessert from Southern Africa. | Poor | Ignored *"dessert"* constraint; returned sausage (*Boerewors*) |
 
-## Known Limitations & Future Improvements
+### 2. Unseen Test Set Evaluation (5 Held-Out Prompts)
 
+| # | Prompt | Expected (Preview) | Model Output | Assessment | Key Observation |
+| :---: | :--- | :--- | :--- | :---: | :--- |
+| 1 | Recommend a well-known local dish from Southern Africa. | *Koeksister* (Botswana) | *Boerewors* (South Africa) | Good | Valid regional match; defaults to high-frequency dish |
+| 2 | List a traditional food to try in South Africa. | *Lamington* (South Africa) | *Boerewors* (South Africa) | Mixed | Word-for-word identical to Prompt #1 (mode collapse / low diversity) |
+| 3 | Recommend a well-known local dish from Northern Africa. | *Makroudh* (Algeria) | *Harira* (Tunisia) | Mixed | Right region, but misattributed *Harira* to Tunisia and blended in *tahini* |
+| 4 | List a traditional food to try in Eritrea. | *Fit-fit* (Eritrea) | *Koshari* (labelled Eritrea) | Poor | Direct contradiction: header says Eritrea while description states Egypt |
+| 5 | I'm visiting Eastern Africa; what food should I definitely try? | *Kitfo* (Eritrea) | *Nyama choma* (Kenya) | Good | Valid region & dish, clean sentence ending (reuses phrasing from spot check) |
+
+### 3. Seen Training Examples Evaluation (5 Prompts)
+
+| # | Prompt | Expected Dish | Model Output | Assessment | Key Observation |
+| :---: | :--- | :--- | :--- | :---: | :--- |
+| 1 | Tell me about a signature food from Southern Africa. | *Koeksister* (Botswana) | *Boerewors* (South Africa) | Good | Valid regional match; defaults to *Boerewors* |
+| 2 | List a traditional food to try in Southern Africa. | *Hertzoggie* (South Africa) | *Boerewors* (South Africa) | Mixed | Word-for-word identical to Prompt #3 (duplicate-prompt collapse) |
+| 3 | List a traditional food to try in Southern Africa. | *Skilpadjies* (South Africa) | *Boerewors* (South Africa) | Mixed | Word-for-word identical to Prompt #2; ignores exact training target |
+| 4 | I'm visiting Botswana; what food should I definitely try? | *Biltong, Kilichi or Segwapa* (Botswana) | *Mopane worms* (Botswana) | Mixed | Right country & real dish, but hallucinates prep (*"dried and ground into a powder... topping for meatloaf"*) |
+| 5 | List a traditional food to try in Eastern Africa. | *Mala Mogodu* (Zimbabwe) | *Nyama choma* (Kenya) | Good | Valid regional match; clean sentence ending |
+
+## Root-Cause Analysis & Known Limitations
+
+* **Duplicate-Prompt Mode Collapse**: Evaluating on the training set revealed identical prompt strings (e.g., `"List a traditional food to try in Southern Africa."`) mapped to different target dishes (*Hertzoggie*, *Skilpadjies*). Under deterministic decoding, the model collapsed to the single highest-probability "safe" dish per region (*Boerewors* for Southern Africa, *Nyama choma* for Eastern Africa). *Next step:* Deduplicate/diversify prompts so each maps to a unique intent or dish, cap high-frequency dishes, and enable sampling (`temperature` / `top_p`) during inference.
 * **Constraint & Category Drift**: Training prompts only asked for generic `"food"` or `"dish"`, so specific constraints like `"dessert"` were ignored. *Next step:* Add category-specific prompt templates (desserts, street food, drinks, mains).
-* **Multi-Entity Blending**: Single-location training templates caused `"Nigeria or Ghana"` to blend into `"Ghana in Northern Nigeria"`. *Next step:* Include multi-country choice prompts and responses during data generation.
-* **Small-Model Factual Drift**: At 1B parameters, free-form phrasing occasionally shifts cooking details (e.g., *Boerewors* simmered instead of grilled) or repeats high-frequency dishes. *Next step:* Expand training data diversity and experiment with higher LoRA ranks or larger models (e.g., Gemma 3-4B with quantization).
+* **Multi-Entity Blending & Slot Conflicts**: Single-location training templates caused `"Nigeria or Ghana"` to blend into `"Ghana in Northern Nigeria"`, and forced underrepresented countries like Eritrea to pair with the wrong dish (*Koshari*, Egypt). *Next step:* Balance country coverage and include multi-country choice prompts during data generation.
+* **Small-Model Factual & Ingredient Drift**: At 1B parameters, free-form phrasing occasionally shifts cooking details (e.g., *Boerewors* simmered instead of grilled, *Mopane worms* as a meatloaf topping) or blends ingredients across recipes (e.g., *tahini* in *Harira*). *Next step:* Expand training data diversity and experiment with higher LoRA ranks or larger models (e.g., Gemma 3-4B with quantization).
 
 ## Tech Stack
 
@@ -73,7 +96,7 @@ Compared to the raw base model (which produced unformatted next-token continuati
 ├── notebooks/
 │   ├── 01_data_generation.ipynb      # Converts raw Africa Galore JSON to Q&A pairs
 │   ├── 02_data_preparation.ipynb     # Cleans, validates, splits, and formats data
-│   └── 03_train_and_evaluate.ipynb   # Fine-tunes Gemma 3-1B with LoRA & runs spot checks
+│   └── 03_train_and_evaluate.ipynb   # Fine-tunes Gemma 3-1B with LoRA & runs evaluations
 ├── data/
 │   ├── africa_galore_qa_food.jsonl         # Intermediate generated Q&A dataset
 │   ├── conversational_training_data.jsonl  # 80% formatted training split
@@ -85,7 +108,7 @@ Compared to the raw base model (which produced unformatted next-token continuati
 
 1. Run `01_data_generation.ipynb` in Google Colab to generate `africa_galore_qa_food.jsonl` in Google Drive.
 2. Run `02_data_preparation.ipynb` to clean the text, repair truncation and country mislabels, split 80/20 (`random_state=42`), and export `conversational_training_data.jsonl` and `conversational_test_data.jsonl`.
-3. Run `03_train_and_evaluate.ipynb` on a **T4 GPU** with `KAGGLE_USERNAME` and `KAGGLE_KEY` set in Colab Secrets to fine-tune `gemma3_1b` with LoRA and run manual spot checks.
+3. Run `03_train_and_evaluate.ipynb` on a **T4 GPU** with `KAGGLE_USERNAME` and `KAGGLE_KEY` set in Colab Secrets to fine-tune `gemma3_1b` with LoRA and run manual spot checks, unseen test evaluation, and seen training evaluation.
 
 ## Dataset Attribution
 
